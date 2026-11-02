@@ -53,6 +53,12 @@ const YOUTUBE_URL = "https://www.youtube.com/watch?v=_Y_EwBS8Xkw";
 // Ad pods can contain multiple back-to-back ads (e.g. "1 of 3"), so the
 // cutoff needs enough headroom to wait out the whole pod, not just one ad.
 const AD_WAIT_MAX_MS = 180_000;
+const QUALITY_WAIT_MAX_MS = 60_000;
+// If the top quality never arrives in time, this is the lowest we still keep.
+const MIN_ACCEPTABLE_HEIGHT = 1080;
+// Real frames are ~2 MB; YouTube's flat error screen is ~35 KB.
+const MIN_SCREENSHOT_BYTES = 200_000;
+const QUALITY_HEIGHTS = { hd2160: 2160, hd1440: 1440, hd1080: 1080, hd720: 720, large: 480, medium: 360, small: 240, tiny: 144 };
 
 async function isAdShowing(page) {
   return (await page.locator(".ad-showing").count()) > 0;
@@ -74,13 +80,6 @@ async function skipOrWaitAds(page) {
         await skipBtn.first().click({ timeout: 2000 });
         console.log("Clicked skip ad button");
         await page.waitForTimeout(1500);
-
-        // If skipping revealed the real video (no further ad queued in the
-        // pod), set quality right away instead of waiting for this whole
-        // function to return.
-        if (!(await isAdShowing(page))) {
-          await setHighestQuality(page);
-        }
       } catch {
         // Button disappeared, loop again
       }
@@ -95,50 +94,53 @@ async function skipOrWaitAds(page) {
   }
 }
 
-async function setHighestQuality(page) {
-  try {
-    const player = page.locator("#movie_player");
+// Requests the best quality through the player API and waits until the video
+// is really decoding at that height. Ads reset the quality, so the request is
+// repeated on every poll. Throws if the frame isn't good enough, so a blurry
+// or error frame is retried instead of saved.
+async function waitForHighestQuality(page) {
+  const start = Date.now();
+  let lastTime = null;
+  let state;
 
-    // Hover the player to make controls appear
-    await player.hover();
-    await page.waitForTimeout(500);
-
-    // Click the Settings (gear) button
-    await page.locator(".ytp-settings-button").click({ timeout: 5000 });
-    await page.waitForTimeout(600);
-
-    // Click "Quality" menu item
-    await page.locator('.ytp-menuitem:has-text("Quality")').click({ timeout: 5000 });
-    await page.waitForTimeout(600);
-
-    // Get all quality options and pick the best one (highest number)
-    const options = page.locator(".ytp-menuitem");
-    const count = await options.count();
-
-    // Quality labels look like "1080p", "720p", "1080p60", etc.
-    // They appear in descending order — pick the first numeric one (best quality)
-    let picked = false;
-    for (let i = 0; i < count; i++) {
-      const label = await options.nth(i).textContent();
-      if (label && /^\d{3,4}p/.test(label.trim())) {
-        console.log(`Setting quality to: ${label.trim()}`);
-        await options.nth(i).click();
-        picked = true;
-        break;
-      }
+  while (Date.now() - start < QUALITY_WAIT_MAX_MS) {
+    if (await isAdShowing(page)) {
+      await skipOrWaitAds(page);
+      lastTime = null;
     }
 
-    if (!picked) {
-      console.log("Could not find quality option, using default");
-      // Dismiss menu by pressing Escape
-      await page.keyboard.press("Escape");
+    state = await page.evaluate((heights) => {
+      const player = document.querySelector("#movie_player");
+      const video = document.querySelector("video");
+      const levels = player?.getAvailableQualityLevels?.() || [];
+      const best = levels.find((level) => heights[level]);
+      if (best) player.setPlaybackQualityRange(best, best);
+      return {
+        best,
+        targetHeight: heights[best] || 0,
+        height: video?.videoHeight || 0,
+        time: video?.currentTime || 0,
+        hasError: !!document.querySelector(".ytp-error"),
+      };
+    }, QUALITY_HEIGHTS);
+
+    if (state.hasError) throw new Error("YouTube player is showing an error");
+
+    const isPlaying = lastTime !== null && state.time > lastTime;
+    if (isPlaying && state.targetHeight && state.height >= state.targetHeight) {
+      console.log(`Quality ready: ${state.best} (${state.height}p)`);
+      return;
     }
 
-    // Let the player rebuffer at the new quality
-    await page.waitForTimeout(4000);
-  } catch (err) {
-    console.log("Quality selection failed, continuing:", err.message);
+    lastTime = state.time;
+    await page.waitForTimeout(2000);
   }
+
+  if (state?.height >= MIN_ACCEPTABLE_HEIGHT) {
+    console.log(`Top quality not reached, using ${state.height}p`);
+    return;
+  }
+  throw new Error(`Video stuck at ${state?.height || 0}p after ${QUALITY_WAIT_MAX_MS / 1000}s`);
 }
 
 async function captureYoutube() {
@@ -211,28 +213,25 @@ async function captureYoutube() {
     // Handle ads
     await skipOrWaitAds(page);
 
-    // Set highest available quality
-    await setHighestQuality(page);
+    await waitForHighestQuality(page);
 
-    // A new ad can start during quality-setting/buffering; make sure it's
-    // clear before we treat the frame as the real stream.
-    if (await isAdShowing(page)) {
-      console.log("Ad appeared after quality selection, waiting again...");
-      await skipOrWaitAds(page);
-    }
+    // Let a few sharp frames paint after the quality switch
+    await page.waitForTimeout(3000);
 
-    // Live streams have duration=Infinity so we wait for readyState >= 1 (metadata loaded)
-    // then add a buffer for a full frame to be painted
-    await page.waitForFunction(
-      () => { const v = document.querySelector("video"); return v && v.readyState >= 1; },
-      { timeout: 20000 }
-    ).catch(() => {});
-    await page.waitForTimeout(5000);
+    // The element screenshot also picks up whatever is layered over the video
+    // (buffering spinner, ad banners), so hide everything but the video itself.
+    await page.addStyleTag({
+      content: "#movie_player > :not(.html5-video-container) { visibility: hidden !important; }",
+    });
 
     // Screenshot just the raw video element — clean frame, no UI chrome
     const video = page.locator("video").first();
     const filename = path.join(screenshotsDir, `gc_bookmap_${timeStamp}.png`);
     await video.screenshot({ path: filename });
+    if (fs.statSync(filename).size < MIN_SCREENSHOT_BYTES) {
+      fs.unlinkSync(filename);
+      throw new Error("Screenshot too small, probably an error screen");
+    }
     console.log(`Saved: ${filename}`);
     await uploadToS3(filename, `${dateDir}/gc_bookmap_${timeStamp}.png`);
     try {
