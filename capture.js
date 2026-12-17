@@ -58,6 +58,9 @@ const QUALITY_WAIT_MAX_MS = 60_000;
 const MIN_ACCEPTABLE_HEIGHT = 1080;
 // Real frames are ~2 MB; YouTube's flat error screen is ~35 KB.
 const MIN_SCREENSHOT_BYTES = 200_000;
+// Hard limit for the whole run, retries included. Exiting also makes
+// Playwright kill the browser it launched.
+const CAPTURE_TIMEOUT_MS = 10 * 60_000;
 const QUALITY_HEIGHTS = { hd2160: 2160, hd1440: 1440, hd1080: 1080, hd720: 720, large: 480, medium: 360, small: 240, tiny: 144 };
 
 async function isAdShowing(page) {
@@ -262,5 +265,10 @@ async function captureWithRetry(maxAttempts = 3) {
   console.error("All attempts failed.");
   process.exit(1);
 }
+
+setTimeout(() => {
+  console.error(`Capture timed out after ${CAPTURE_TIMEOUT_MS / 60_000} min, exiting.`);
+  process.exit(1);
+}, CAPTURE_TIMEOUT_MS).unref();
 
 captureWithRetry();

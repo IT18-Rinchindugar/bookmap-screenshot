@@ -2,7 +2,11 @@ const { execFile } = require("child_process");
 const path = require("path");
 
 const SCRIPT = path.join(__dirname, "capture.js");
-const INTERVAL_MINUTES = Number(process.argv[2]) || 30;
+const INTERVAL_MINUTES = Number(process.argv[2]) || 15;
+// Backstop in case capture.js hangs past its own watchdog. Without it a stuck
+// capture blocks every later run, since the next one is only scheduled after
+// this one exits.
+const CAPTURE_TIMEOUT_MS = 12 * 60_000;
 
 function isWeekend() {
   const day = new Date().getDay(); // 0=Sun, 6=Sat
@@ -27,7 +31,7 @@ function runCapture() {
   }
 
   console.log(`[${now}] Starting capture...`);
-  execFile(process.execPath, [SCRIPT], { cwd: __dirname }, (err, stdout, stderr) => {
+  execFile(process.execPath, [SCRIPT], { cwd: __dirname, timeout: CAPTURE_TIMEOUT_MS, killSignal: "SIGKILL" }, (err, stdout, stderr) => {
     if (stdout) process.stdout.write(stdout);
     if (stderr) process.stderr.write(stderr);
     if (err) console.error(`Capture error (code ${err.code}):`, err.message);
@@ -46,5 +50,5 @@ function scheduleNext() {
 console.log(`Scheduler started. Runs every ${INTERVAL_MINUTES} minutes, Mon–Fri only.`);
 console.log("Press Ctrl+C to stop.");
 
-// Run once immediately, then schedule every 30 minutes
+// Run once immediately, then schedule every INTERVAL_MINUTES
 runCapture();
