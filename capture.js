@@ -88,7 +88,7 @@ async function skipOrWaitAds(page) {
       }
     } else {
       console.log("Non-skippable ad playing, waiting...");
-      await page.waitForTimeout(3000);
+      await page.waitForTimeout(1000);
     }
   }
 
@@ -97,19 +97,19 @@ async function skipOrWaitAds(page) {
   }
 }
 
-// Requests the best quality through the player API and waits until the video
-// is really decoding at that height. Ads reset the quality, so the request is
-// repeated on every poll. Throws if the frame isn't good enough, so a blurry
-// or error frame is retried instead of saved.
+// Requests the best quality through the player API and waits until a frame is
+// decoded at that height. It doesn't wait for playback: the first frame is
+// already live, and a 1-CPU server often stalls when playing 1440p. Ads reset
+// the quality, so the request is repeated on every poll. Throws if the frame
+// isn't good enough, so a blurry or error frame is retried instead of saved.
 async function waitForHighestQuality(page) {
-  const start = Date.now();
-  let lastTime = null;
+  let start = Date.now();
   let state;
 
   while (Date.now() - start < QUALITY_WAIT_MAX_MS) {
     if (await isAdShowing(page)) {
       await skipOrWaitAds(page);
-      lastTime = null;
+      start = Date.now(); // ad time doesn't count against the quality wait
     }
 
     state = await page.evaluate((heights) => {
@@ -122,28 +122,42 @@ async function waitForHighestQuality(page) {
         best,
         targetHeight: heights[best] || 0,
         height: video?.videoHeight || 0,
-        time: video?.currentTime || 0,
+        hasFrame: (video?.readyState || 0) >= 2,
+        isAd: !!document.querySelector(".ad-showing"),
         hasError: !!document.querySelector(".ytp-error"),
       };
     }, QUALITY_HEIGHTS);
 
     if (state.hasError) throw new Error("YouTube player is showing an error");
 
-    const isPlaying = lastTime !== null && state.time > lastTime;
-    if (isPlaying && state.targetHeight && state.height >= state.targetHeight) {
+    if (!state.isAd && state.hasFrame && state.targetHeight && state.height >= state.targetHeight) {
       console.log(`Quality ready: ${state.best} (${state.height}p)`);
       return;
     }
 
-    lastTime = state.time;
-    await page.waitForTimeout(2000);
+    await page.waitForTimeout(1000);
   }
 
-  if (state?.height >= MIN_ACCEPTABLE_HEIGHT) {
+  if (!state?.isAd && state?.hasFrame && state.height >= MIN_ACCEPTABLE_HEIGHT) {
     console.log(`Top quality not reached, using ${state.height}p`);
     return;
   }
   throw new Error(`Video stuck at ${state?.height || 0}p after ${QUALITY_WAIT_MAX_MS / 1000}s`);
+}
+
+// Copies the current frame straight from the video at its native resolution,
+// so spinners, ad banners and other player overlays are never in the picture.
+async function grabFrame(page) {
+  const dataUrl = await page.evaluate(() => {
+    const video = document.querySelector("video");
+    if (document.querySelector(".ad-showing")) throw new Error("Ad started before the frame was taken");
+    const canvas = document.createElement("canvas");
+    canvas.width = video.videoWidth;
+    canvas.height = video.videoHeight;
+    canvas.getContext("2d").drawImage(video, 0, 0);
+    return canvas.toDataURL("image/png");
+  });
+  return Buffer.from(dataUrl.split(",")[1], "base64");
 }
 
 async function captureYoutube() {
@@ -165,8 +179,8 @@ async function captureYoutube() {
   // login attempts from automation-controlled browsers) which avoids it.
   const authFile = path.join(__dirname, "youtube_auth.json");
   const context = await browser.newContext({
-    viewport: { width: 1920, height: 1080 },
-    deviceScaleFactor: 2,
+    // Kept small to save CPU; grabFrame doesn't depend on the page size.
+    viewport: { width: 1280, height: 720 },
     userAgent:
       "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36",
     storageState: fs.existsSync(authFile) ? authFile : undefined,
@@ -179,8 +193,7 @@ async function captureYoutube() {
 
   // Pre-accept Google's GDPR consent wall so it never renders. Without this,
   // servers with an EU-geolocated IP get a consent interstitial (in the
-  // local language) that hides #movie_player and the "Accept all" click
-  // below never matches because the button text isn't English there.
+  // local language) that hides #movie_player.
   await context.addCookies([
     { name: "CONSENT", value: "YES+", domain: ".youtube.com", path: "/" },
     { name: "CONSENT", value: "YES+", domain: ".google.com", path: "/" },
@@ -193,14 +206,6 @@ async function captureYoutube() {
     console.log(`Navigating to ${YOUTUBE_URL} ...`);
     await page.goto(YOUTUBE_URL, { waitUntil: "domcontentloaded", timeout: 30000 });
 
-    // Dismiss cookie / consent dialog if present
-    try {
-      await page.locator('button:has-text("Accept all")').click({ timeout: 3000 });
-      await page.waitForTimeout(1000);
-    } catch {
-      // No dialog
-    }
-
     // If YouTube shows an error page, reload once and try again
     const hasError = await page.locator("yt-error-screen, .yt-playability-error-supported-renderers").count() > 0;
     if (hasError) {
@@ -209,32 +214,17 @@ async function captureYoutube() {
       await page.waitForTimeout(3000);
     }
 
-    // Wait for the player to appear
+    // No fixed waits from here on: once playback starts it saturates the CPU,
+    // so the frame has to be taken as soon as it is decoded.
     await page.locator("#movie_player").waitFor({ state: "visible", timeout: 15000 });
-    await page.waitForTimeout(3000);
-
-    // Handle ads
-    await skipOrWaitAds(page);
-
     await waitForHighestQuality(page);
 
-    // Let a few sharp frames paint after the quality switch
-    await page.waitForTimeout(3000);
-
-    // The element screenshot also picks up whatever is layered over the video
-    // (buffering spinner, ad banners), so hide everything but the video itself.
-    await page.addStyleTag({
-      content: "#movie_player > :not(.html5-video-container) { visibility: hidden !important; }",
-    });
-
-    // Screenshot just the raw video element — clean frame, no UI chrome
-    const video = page.locator("video").first();
-    const filename = path.join(screenshotsDir, `gc_bookmap_${timeStamp}.png`);
-    await video.screenshot({ path: filename });
-    if (fs.statSync(filename).size < MIN_SCREENSHOT_BYTES) {
-      fs.unlinkSync(filename);
-      throw new Error("Screenshot too small, probably an error screen");
+    const frame = await grabFrame(page);
+    if (frame.length < MIN_SCREENSHOT_BYTES) {
+      throw new Error("Screenshot too small, probably a blank frame");
     }
+    const filename = path.join(screenshotsDir, `gc_bookmap_${timeStamp}.png`);
+    fs.writeFileSync(filename, frame);
     console.log(`Saved: ${filename}`);
     await uploadToS3(filename, `${dateDir}/gc_bookmap_${timeStamp}.png`);
     try {
